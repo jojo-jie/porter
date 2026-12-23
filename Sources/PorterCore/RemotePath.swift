@@ -22,37 +22,41 @@ public enum RemoteShellPath {
     /// Paths are single-quoted per ``remoteSingleQuoted(_:)`` (no unescaped user interpolation). For cross-host safety,
     /// validate basename segments with ``RemoteFileNameValidation`` before building paths.
     public static func moveItemShellCommand(from oldPath: String, to newPath: String) -> String {
-        "mv -- \(remoteSingleQuoted(oldPath)) \(remoteSingleQuoted(newPath))"
+        "mv -- \(remotePathShellArgument(for: oldPath)) \(remotePathShellArgument(for: newPath))"
     }
 
     /// POSIX `sh` snippet: remove a file/symlink (`rm -f`) or directory tree (`rm -rf`), with safely quoted path.
     public static func removeItemShellCommand(path: String, recursive: Bool) -> String {
         if recursive {
-            return "rm -rf -- \(remoteSingleQuoted(path))"
+            return "rm -rf -- \(remotePathShellArgument(for: path))"
         }
-        return "rm -f -- \(remoteSingleQuoted(path))"
+        return "rm -f -- \(remotePathShellArgument(for: path))"
     }
 
-    /// POSIX `sh` snippet: create a directory when the path does not already exist (`mkdir -p`).
+    /// Create a directory without silently accepting an existing path.
     public static func createDirectoryShellCommand(path: String) -> String {
         let target = remotePathShellArgument(for: path)
         return """
-        if test -e -- \(target); then exit 2; fi
-        mkdir -p -- \(target)
+        if \(itemExistsTestLine(for: path)); then exit 2; fi
+        mkdir -- \(target)
         """
     }
 
-    /// POSIX `sh` snippet: create an empty file when the path does not already exist (`touch`).
+    /// Create an empty file with shell noclobber so a concurrent creator is never overwritten.
     public static func createEmptyFileShellCommand(path: String) -> String {
         let target = remotePathShellArgument(for: path)
         return """
-        if test -e -- \(target); then exit 2; fi
-        touch -- \(target)
+        if \(itemExistsTestLine(for: path)); then exit 2; fi
+        (set -C; : > \(target))
         """
     }
 
-    static func remoteSingleQuoted(_ value: String) -> String {
+    public static func shellSingleQuoted(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\"'\"'") + "'"
+    }
+
+    static func remoteSingleQuoted(_ value: String) -> String {
+        shellSingleQuoted(value)
     }
 }
 
@@ -62,16 +66,23 @@ public enum RemoteShellPath {
 /// ``RemoteShellPath/changeDirectoryCommand(for:)`` without nested quoting issues. Using a pipe into `bash` stdin
 /// causes `exec bash` to exit immediately when SSH closes the pipe. Requires `base64` and `bash` on the server.
 public enum PorterSSHInteractiveCommand {
-    public static func localShellInvocation(hostAlias: String, remotePath: String) -> String {
+    public static func localShellInvocation(
+        hostAlias: String,
+        remotePath: String,
+        configPath: String? = SSHConfigPathResolver.preferredConfigPath
+    ) -> String {
+        let configArguments = SSHConfigPathResolver.commandLineArguments(forConfigPath: configPath)
+            .map(posixSingleQuoted).joined(separator: " ")
+        let prefix = configArguments.isEmpty ? "ssh -t" : "ssh -t \(configArguments)"
         let trimmed = remotePath.trimmingCharacters(in: .whitespacesAndNewlines)
         let cdLine = RemoteShellPath.changeDirectoryCommand(for: trimmed)
         let innerShell = cdLine + " && exec bash -i"
         guard let data = innerShell.data(using: .utf8) else {
-            return "ssh -t -- \(posixSingleQuoted(hostAlias))"
+            return "\(prefix) -- \(posixSingleQuoted(hostAlias))"
         }
         let encoded = data.base64EncodedString()
         let remoteCommand = "bash -lc \"$(printf %s \(posixSingleQuoted(encoded)) | base64 -d)\""
-        return "ssh -t -- \(posixSingleQuoted(hostAlias)) \(posixSingleQuoted(remoteCommand))"
+        return "\(prefix) -- \(posixSingleQuoted(hostAlias)) \(posixSingleQuoted(remoteCommand))"
     }
 
     private static func posixSingleQuoted(_ value: String) -> String {
@@ -158,9 +169,12 @@ public enum RemotePathCodec {
 
 extension RemoteShellPath {
     /// Shell argument for a remote path, with the same `~` / quoting rules as ``changeDirectoryCommand(for:)``.
-    static func remotePathShellArgument(for path: String) -> String {
+    public static func remotePathShellArgument(for path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalized = trimmed.isEmpty ? "~" : trimmed
+        return literalPathArgument(trimmed.isEmpty ? "~" : trimmed)
+    }
+
+    private static func literalPathArgument(_ normalized: String) -> String {
         if normalized == "~" || normalized == "~/" {
             return "\"$HOME\""
         }
@@ -174,9 +188,11 @@ extension RemoteShellPath {
         return remoteSingleQuoted(normalized)
     }
 
-    /// POSIX `test -e` for a remote path, with the same `~` / quoting rules as ``changeDirectoryCommand(for:)``.
+    /// POSIX existence check (including dangling symlinks), with the same `~` / quoting rules as ``changeDirectoryCommand(for:)``.
     public static func itemExistsTestLine(for path: String) -> String {
-        "test -e -- \(remotePathShellArgument(for: path))"
+        let target = remotePathShellArgument(for: path)
+        // POSIX test has no -- delimiter; -L also detects dangling symlinks.
+        return "test -e \(target) || test -L \(target)"
     }
 
     /// One remote shell script that probes many paths; prints `PORTER_EXISTS <index> <0|1>` per line.
@@ -189,6 +205,38 @@ extension RemoteShellPath {
             )
         }
         return lines.joined(separator: "\n")
+    }
+
+    /// Keep each remote command below the per-argument limit, including shell escaping.
+    /// A loop sends each path just once. Indices start at zero in each chunk.
+    public static func existenceProbes(paths: [String]) -> [(command: String, count: Int)] {
+        let prefix = "set +e\ni=0\nfor p in"
+        let suffix = """
+
+        do
+          if test -e "$p" || test -L "$p"; then v=1; else v=0; fi
+          echo "PORTER_EXISTS $i $v"
+          i=$((i+1))
+        done
+        """
+        let budget = 64 * 1024 - suffix.utf8.count
+        var batches: [(String, Int)] = []
+        var command = prefix
+        var count = 0
+        for path in paths {
+            // The directory has been normalized already. A trailing space in
+            // the local filename must be preserved during conflict checks.
+            let argument = " " + literalPathArgument(path)
+            if count > 0 && command.utf8.count + argument.utf8.count > budget {
+                batches.append((command + suffix, count))
+                command = prefix
+                count = 0
+            }
+            command += argument
+            count += 1
+        }
+        if count > 0 { batches.append((command + suffix, count)) }
+        return batches
     }
 
     /// Parses ``batchItemExistenceProbeScript(paths:)`` output; `nil` entries were not reported.

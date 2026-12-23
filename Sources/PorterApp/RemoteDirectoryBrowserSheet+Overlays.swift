@@ -4,6 +4,93 @@ import PorterCore
 import SwiftUI
 
 extension RemoteDirectoryBrowserSheet {
+    func logTailPreviewOverlay(_ preview: LogTailPreview) -> some View {
+        ZStack {
+            Color.black.opacity(0.18)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    closeLogTailPreview()
+                }
+
+            VStack(alignment: .leading, spacing: 0) {
+                HStack(alignment: .top, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("文件尾部")
+                            .font(.system(.headline).weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text(preview.remotePath)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(2)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Button {
+                        closeLogTailPreview()
+                    } label: {
+                        Image(systemName: "xmark.circle.fill")
+                            .symbolRenderingMode(.hierarchical)
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("关闭尾部预览")
+                    .porterPointingHandCursor()
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 18)
+                .padding(.bottom, 12)
+
+                Rectangle()
+                    .fill(Color.porterBorder)
+                    .frame(height: 1)
+
+                ScrollView(.vertical, showsIndicators: true) {
+                    Text(preview.content)
+                        .font(.system(.caption, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .topLeading)
+                        .padding(16)
+                }
+                .porterOverlayScrollIndicators()
+                .background(Color.porterCanvas.opacity(0.72))
+
+                HStack(spacing: 10) {
+                    Spacer()
+                    Button("复制内容") {
+                        copyToPasteboard(preview.content, statusMessage: "已复制尾部内容：\(preview.fileName)")
+                    }
+                    .buttonStyle(.bordered)
+                    .porterPointingHandCursor()
+
+                    Button("关闭", role: .cancel) {
+                        closeLogTailPreview()
+                    }
+                    .keyboardShortcut(.cancelAction)
+                    .porterPointingHandCursor()
+                }
+                .padding(.horizontal, 20)
+                .padding(.vertical, 14)
+            }
+            .frame(width: 620, height: 430)
+            .background(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(Color.porterSurface)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .strokeBorder(Color.porterBorder, lineWidth: 1)
+            )
+            .shadow(color: .black.opacity(0.20), radius: 22, x: 0, y: 12)
+            .contentShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .onTapGesture {}
+        }
+    }
+
     func newItemPromptOverlay(_ prompt: NewItemPrompt) -> some View {
         let isFolder = prompt.kind == .folder
         let fieldLabel = isFolder ? "文件夹名称 *" : "文件名称 *"
@@ -371,4 +458,3 @@ private struct PorterRenameCardShakeEffect: GeometryEffect {
         return ProjectionTransform(CGAffineTransform(translationX: offset, y: 0))
     }
 }
-

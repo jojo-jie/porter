@@ -2,46 +2,52 @@ import Foundation
 import PorterCore
 
 enum ConnectionPreflight {
-    static func test(hostAlias: String) async -> String {
+    struct Result: Sendable {
+        enum Status: Sendable {
+            case success
+            case failure
+        }
+
+        let status: Status
+        let message: String
+    }
+
+    static func test(hostAlias: String, configPath: String? = SSHConfigPathResolver.preferredConfigPath) async -> Result {
         let trimmed = hostAlias.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return "未指定 SSH Host alias。"
+            return Result(status: .failure, message: "未指定 SSH Host alias。")
         }
 
-        let sshResult = await Task.detached(priority: .userInitiated) {
-            runSSHProbe(hostAlias: trimmed)
-        }.value
+        let sshResult = await PorterSSH.runAsync(host: trimmed, remoteCommand: "/bin/true", configPath: configPath,
+                                                 reuseConnection: false)
+        if sshResult.wasCancelled {
+            return Result(status: .failure, message: "连接测试已取消。")
+        }
 
         if sshResult.exitCode != 0 {
-            return "SSH 失败：\(humanReadableProbeOutput(sshResult.output, fallback: "退出码 \(sshResult.exitCode)"))"
+            return Result(
+                status: .failure,
+                message: "SSH 失败：\(humanReadableProbeOutput(sshResult.output, fallback: "退出码 \(sshResult.exitCode)"))"
+            )
         }
 
-        let sftpResult = await Task.detached(priority: .userInitiated) {
-            PorterSFTPBatch.run(host: trimmed, batchScript: "pwd\n")
-        }.value
+        let sftpResult = await PorterSFTPBatch.runAsync(host: trimmed, batchScript: "pwd\n", configPath: configPath)
+        if sftpResult.wasCancelled {
+            return Result(status: .failure, message: "连接测试已取消。")
+        }
 
         if sftpResult.exitCode != 0 {
-            return "SSH 已通过；SFTP 失败：\(humanReadableProbeOutput(sftpResult.output, fallback: "退出码 \(sftpResult.exitCode)"))"
+            return Result(
+                status: .failure,
+                message: "SSH 已通过；SFTP 失败：\(humanReadableProbeOutput(sftpResult.output, fallback: "退出码 \(sftpResult.exitCode)"))"
+            )
         }
 
         let detail = sftpResult.output.trimmingCharacters(in: .whitespacesAndNewlines)
         if detail.isEmpty {
-            return "连接正常：SSH 与 SFTP 均可用。"
+            return Result(status: .success, message: "连接正常：SSH 与 SFTP 均可用。")
         }
-        return "连接正常：SSH 与 SFTP 均可用（远端 pwd：\(detail.prefix(120))）。"
-    }
-
-    private static func runSSHProbe(hostAlias: String) -> (exitCode: Int32, output: String) {
-        let result = PorterSubprocess.run(
-            executable: "/usr/bin/ssh",
-            arguments: [
-                "-o", "BatchMode=yes",
-                "-o", "ConnectTimeout=10",
-                hostAlias,
-                "/bin/true",
-            ]
-        )
-        return (result.exitCode, result.output)
+        return Result(status: .success, message: "连接正常：SSH 与 SFTP 均可用（远端 pwd：\(detail.prefix(120))）。")
     }
 
     private static func humanReadableProbeOutput(_ output: String, fallback: String) -> String {

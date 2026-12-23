@@ -11,8 +11,10 @@ extension RemoteDirectoryBrowserSheet {
                     .foregroundStyle(.tertiary)
                     .imageScale(.small)
 
-                TextField("筛选或输入子目录路径", text: $filterText)
+                TextField("筛选或输入子目录路径", text: $browser.filterText)
                     .textFieldStyle(.plain)
+                    .focused($isFilterFocused)
+                    .font(.system(.callout, design: .monospaced))
                     .frame(maxWidth: .infinity)
                     .onSubmit {
                         submitFilterPath()
@@ -40,8 +42,17 @@ extension RemoteDirectoryBrowserSheet {
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(Color.porterBorder, lineWidth: 1)
+                    .strokeBorder(isFilterFocused ? Color.porterAccent.opacity(0.55) : Color.porterBorder, lineWidth: isFilterFocused ? 1.5 : 1)
             )
+
+            filterToolbarIconButton(
+                systemName: "magnifyingglass.circle",
+                help: "在当前目录下递归搜索筛选关键词（最多 4 层、80 条结果）",
+                accessibilityLabel: "远端递归搜索",
+                isDisabled: browser.isLoading || isSearchingRemote || filterText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ) {
+                performRemoteSearch()
+            }
 
             filterToolbarIconButton(
                 systemName: "folder.badge.plus",
@@ -105,8 +116,10 @@ extension RemoteDirectoryBrowserSheet {
         systemName: String,
         help: String,
         accessibilityLabel: String,
+        isDisabled: Bool? = nil,
         action: @escaping () -> Void
     ) -> some View {
+        let disabled = isDisabled ?? !canMutateCurrentDirectory
         Button(action: action) {
             Image(systemName: systemName)
                 .imageScale(.medium)
@@ -124,7 +137,7 @@ extension RemoteDirectoryBrowserSheet {
         .foregroundStyle(Color.porterAccent)
         .help(help)
         .accessibilityLabel(accessibilityLabel)
-        .disabled(!canMutateCurrentDirectory)
-        .porterPointingHandCursor(canMutateCurrentDirectory)
+        .disabled(disabled)
+        .porterPointingHandCursor(!disabled)
     }
 }

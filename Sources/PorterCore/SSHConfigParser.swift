@@ -16,7 +16,7 @@ public enum SSHConfigParser {
 
     private static func readLines(from url: URL, visited: inout Set<URL>) -> [String] {
         let standardizedURL = url.standardizedFileURL
-        guard visited.insert(standardizedURL).inserted,
+        guard visited.insert(standardizedURL.resolvingSymlinksInPath()).inserted,
               let content = try? String(contentsOf: standardizedURL, encoding: .utf8)
         else {
             return []
@@ -126,7 +126,16 @@ public enum SSHConfigParser {
                 flush()
                 activeNames = directive.arguments
                 activeValues = [:]
-            } else if !activeNames.isEmpty, ["hostname", "user", "port"].contains(keyword) {
+            } else if keyword == "match" {
+                // Match starts a conditional block. Its values must not leak into
+                // the preceding Host's display metadata (or execute Match exec).
+                flush()
+                activeNames = []
+                activeValues = [:]
+            } else if !activeNames.isEmpty,
+                      ["hostname", "user", "port"].contains(keyword),
+                      activeValues[keyword] == nil {
+                // OpenSSH uses the first obtained value for each parameter.
                 activeValues[keyword] = directive.arguments.joined(separator: " ")
             }
         }

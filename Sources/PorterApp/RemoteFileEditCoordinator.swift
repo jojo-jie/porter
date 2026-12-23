@@ -8,12 +8,14 @@ final class RemoteFileEditCoordinator: ObservableObject {
     @Published private(set) var busySessionKeys: Set<String> = []
 
     private struct Session {
+        let id = UUID()
         let host: String
+        let configPath: String?
         let remotePath: String
         let fileName: String
         let localURL: URL
         let remoteParentDirectory: String
-        var lastSyncedModificationDate: Date?
+        var syncRevision: RemoteEditSyncRevision
         var acceptsUploads: Bool
         var watcher: DirectoryChangeWatcher?
         var debouncedUploadTask: Task<Void, Never>?
@@ -24,12 +26,23 @@ final class RemoteFileEditCoordinator: ObservableObject {
 
     private var sessions: [String: Session] = [:]
 
-    func sessionKey(host: String, remotePath: String) -> String {
-        "\(host)\u{1F}|" + Self.canonicalRemotePath(remotePath)
+    func sessionKey(host: String, remotePath: String, configPath: String? = SSHConfigPathResolver.preferredConfigPath) -> String {
+        Self.cacheHostIdentity(host: host, configPath: configPath) + "|" + Self.canonicalRemotePath(remotePath)
     }
 
-    func isBusy(host: String, remotePath: String) -> Bool {
-        busySessionKeys.contains(sessionKey(host: host, remotePath: remotePath))
+    /// Config scopes the alias: identical names in two config files may point at different servers.
+    static func cacheHostIdentity(host: String, configPath: String?) -> String {
+        let config = SSHConfigPathResolver.commandLineArguments(forConfigPath: configPath).last ?? ""
+        return "connection-" + RemoteEditCache.remotePathHash("\(host.utf8.count):\(host)\(config)")
+    }
+
+    func isBusy(host: String, remotePath: String, configPath: String? = SSHConfigPathResolver.preferredConfigPath) -> Bool {
+        let key = sessionKey(host: host, remotePath: remotePath, configPath: configPath)
+        return busySessionKeys.contains { Self.isSameOrDescendantSessionKey($0, of: key) }
+    }
+
+    nonisolated static func isSameOrDescendantSessionKey(_ candidate: String, of parent: String) -> Bool {
+        candidate == parent || candidate.hasPrefix(parent.hasSuffix("/") ? parent : parent + "/")
     }
 
     func hasEditSession(host: String, remotePath: String) -> Bool {
@@ -40,21 +53,28 @@ final class RemoteFileEditCoordinator: ObservableObject {
     ///
     /// Closing the default app does not reliably emit a filesystem event, so clean sessions can otherwise
     /// remain in memory and block remote operations indefinitely.
-    func remoteMutationBlockMessage(host: String, remotePath: String, fileName: String) -> String? {
+    func remoteMutationBlockMessage(
+        host: String, remotePath: String, fileName: String,
+        configPath: String? = SSHConfigPathResolver.preferredConfigPath
+    ) -> String? {
         pruneSessionsWithMissingLocalFiles()
-        let key = sessionKey(host: host, remotePath: remotePath)
-        guard let session = sessions[key] else { return nil }
-
-        if session.isUploading || busySessionKeys.contains(key) {
-            return "无法操作：\(fileName) 正在同步本地编辑，请稍后重试。"
+        let key = sessionKey(host: host, remotePath: remotePath, configPath: configPath)
+        let matchingKeys = sessions.keys.filter { Self.isSameOrDescendantSessionKey($0, of: key) }
+        if busySessionKeys.contains(where: { Self.isSameOrDescendantSessionKey($0, of: key) }) {
+            return "无法操作：\(fileName) 或其子文件正在同步本地编辑，请稍后重试。"
         }
-
-        if Self.localFileNeedsUpload(session: session) {
-            handleLocalFileChange(sessionKey: key)
-            return "无法操作：\(fileName) 还有本地编辑未同步，请等待同步完成后重试。"
+        for sessionKey in matchingKeys {
+            guard let session = sessions[sessionKey] else { continue }
+            if session.isUploading {
+                return "无法操作：\(fileName) 或其子文件正在同步本地编辑，请稍后重试。"
+            }
+            if Self.localFileNeedsUpload(session: session) {
+                handleLocalFileChange(sessionKey: sessionKey)
+                return "无法操作：\(fileName) 或其子文件还有本地编辑未同步，请等待同步完成后重试。"
+            }
         }
-
-        endSession(sessionKey: key)
+        // End clean child sessions as well: a later save must not recreate a renamed/deleted path.
+        for sessionKey in matchingKeys { endSession(sessionKey: sessionKey) }
         return nil
     }
 
@@ -86,10 +106,10 @@ final class RemoteFileEditCoordinator: ObservableObject {
     }
 
     /// Prepares staging copy (if needed), opens the default app, and watches for saves.
-    func beginEdit(host: String, remotePath: String, fileName: String) async -> String {
+    func beginEdit(host: String, remotePath: String, fileName: String, configPath: String? = SSHConfigPathResolver.preferredConfigPath) async -> String {
         pruneSessionsWithMissingLocalFiles()
         let normalizedRemotePath = Self.canonicalRemotePath(remotePath)
-        let key = sessionKey(host: host, remotePath: remotePath)
+        let key = sessionKey(host: host, remotePath: remotePath, configPath: configPath)
         if let existing = sessions[key] {
             if !FileManager.default.fileExists(atPath: existing.localURL.path) {
                 sessions.removeValue(forKey: key)
@@ -100,6 +120,9 @@ final class RemoteFileEditCoordinator: ObservableObject {
             }
         }
 
+        guard !busySessionKeys.contains(key) else {
+            return "正在准备编辑：\(fileName)，请稍后。"
+        }
         busySessionKeys.insert(key)
 
         let stagingDirectory: URL
@@ -108,7 +131,8 @@ final class RemoteFileEditCoordinator: ObservableObject {
             (stagingDirectory, localURL) = try Self.stagingLocations(
                 host: host,
                 remotePath: normalizedRemotePath,
-                fileName: fileName
+                fileName: fileName,
+                configPath: configPath
             )
         } catch {
             busySessionKeys.remove(key)
@@ -124,19 +148,22 @@ final class RemoteFileEditCoordinator: ObservableObject {
                 fileName: fileName,
                 stagingDirectory: stagingDirectory,
                 localURL: localURL,
+                configPath: configPath,
                 openedFromCache: true
             )
         }
 
-        let downloadMessage = await RemoteDownloader.download(
+        let downloadResult = await RemoteDownloader.download(
             host: host,
             remotePath: normalizedRemotePath,
             destinationDirectory: stagingDirectory,
-            remoteIsDirectory: false
+            remoteIsDirectory: false,
+            configPath: configPath
         )
-        guard downloadMessage.contains("下载完成") else {
+        guard downloadResult.succeeded else {
+            // The downloader cleans its private staging area. A conflicting file is not ours.
             busySessionKeys.remove(key)
-            return downloadMessage.replacingOccurrences(of: "下载完成", with: "无法开始编辑")
+            return downloadResult.message.replacingOccurrences(of: "下载完成", with: "无法开始编辑")
         }
 
         guard FileManager.default.fileExists(atPath: localURL.path) else {
@@ -152,6 +179,7 @@ final class RemoteFileEditCoordinator: ObservableObject {
             fileName: fileName,
             stagingDirectory: stagingDirectory,
             localURL: localURL,
+            configPath: configPath,
             openedFromCache: false
         )
     }
@@ -163,16 +191,18 @@ final class RemoteFileEditCoordinator: ObservableObject {
         fileName: String,
         stagingDirectory: URL,
         localURL: URL,
+        configPath: String?,
         openedFromCache: Bool
     ) -> String {
         let parentDirectory = Self.remoteParentDirectory(of: remotePath)
         var session = Session(
             host: host,
+            configPath: configPath,
             remotePath: remotePath,
             fileName: fileName,
             localURL: localURL,
             remoteParentDirectory: parentDirectory,
-            lastSyncedModificationDate: Self.fileModificationDate(at: localURL),
+            syncRevision: RemoteEditSyncRevision(syncedModificationDate: Self.fileModificationDate(at: localURL)),
             acceptsUploads: false,
             watcher: nil,
             debouncedUploadTask: nil,
@@ -239,28 +269,30 @@ final class RemoteFileEditCoordinator: ObservableObject {
         sessions[sessionKey] = session
         busySessionKeys.insert(sessionKey)
 
+        let uploadingSessionID = session.id
         let result = await Self.uploadFile(
             host: session.host,
             localURL: session.localURL,
-            remoteDirectory: session.remoteParentDirectory
+            remoteDirectory: session.remoteParentDirectory,
+            configPath: session.configPath
         )
 
-        guard var session = sessions[sessionKey] else {
-            busySessionKeys.remove(sessionKey)
-            return
-        }
+        // A cancelled upload must not update a replacement session with the same path.
+        guard var session = sessions[sessionKey], session.id == uploadingSessionID else { return }
 
         session.isUploading = false
         busySessionKeys.remove(sessionKey)
 
-        if result.success {
-            session.lastSyncedModificationDate = Self.fileModificationDate(at: session.localURL) ?? mtimeBeforeUpload
+        if result.succeeded {
+            // Only the revision observed before the transfer is known to have been sent.
+            // A save during SFTP must remain dirty and trigger another transfer.
+            session.syncRevision.didUpload(modificationDateAtStart: mtimeBeforeUpload)
         }
         sessions[sessionKey] = session
 
-        postSyncNotification(for: session, success: result.success, message: result.message)
+        postSyncNotification(for: session, success: result.succeeded, message: result.message)
 
-        guard result.success else { return }
+        guard result.succeeded else { return }
 
         let mtimeAfterUpload = Self.fileModificationDate(at: session.localURL)
         let changedDuringUpload = Self.fileModificationAdvanced(from: mtimeBeforeUpload, to: mtimeAfterUpload)
@@ -291,38 +323,43 @@ final class RemoteFileEditCoordinator: ObservableObject {
 
     private static func localFileNeedsUpload(session: Session) -> Bool {
         guard FileManager.default.fileExists(atPath: session.localURL.path) else { return false }
-        let currentDate = fileModificationDate(at: session.localURL)
-        if let last = session.lastSyncedModificationDate, let current = currentDate {
-            return current > last
-        }
-        return currentDate != nil
+        return session.syncRevision.needsUpload(modificationDate: fileModificationDate(at: session.localURL))
     }
 
     private static func fileModificationAdvanced(from before: Date?, to after: Date?) -> Bool {
         guard let before, let after else {
             return before != after
         }
-        return after > before
+        return after != before
     }
 
-    private static func uploadFile(host: String, localURL: URL, remoteDirectory: String) async -> (success: Bool, message: String) {
-        let script = PorterSFTPBatch.buildUploadScript(
-            remoteDirectory: remoteDirectory,
-            localAbsolutePath: localURL.path,
-            isDirectory: false
-        )
-        let result = await Task.detached(priority: .userInitiated) {
-            PorterSFTPBatch.run(host: host, batchScript: script)
-        }.value
+    private static func uploadFile(host: String, localURL: URL, remoteDirectory: String, configPath: String?) async -> RemoteOperationResult {
+        let script: String
+        do {
+            script = try PorterSFTPBatch.buildUploadScript(
+                remoteDirectory: remoteDirectory,
+                localAbsolutePath: localURL.path,
+                isDirectory: false
+            )
+        } catch {
+            return RemoteOperationResult(status: .failure(exitCode: nil), message: error.localizedDescription)
+        }
+        let result = await PorterSFTPBatch.runAsync(host: host, batchScript: script, configPath: configPath)
+        if result.wasCancelled {
+            return RemoteOperationResult(status: .cancelled, message: "编辑同步已取消。")
+        }
 
         if result.exitCode == 0 {
-            return (true, "已同步到远端：\(localURL.lastPathComponent)")
+            return RemoteOperationResult(
+                status: .success,
+                message: "已同步到远端：\(localURL.lastPathComponent)"
+            )
         }
-        let detail = result.output.trimmingCharacters(in: .whitespacesAndNewlines)
-        if detail.isEmpty {
-            return (false, "上传失败（退出码 \(result.exitCode)）")
-        }
-        return (false, "上传失败：\(detail)")
+        return RemoteOperationResult.subprocessFailure(
+            prefix: "上传失败",
+            exitCode: result.exitCode,
+            output: result.output
+        )
     }
 
     private func endSession(sessionKey: String) {
@@ -343,8 +380,8 @@ final class RemoteFileEditCoordinator: ObservableObject {
         return RemotePathCodec.join(Array(segments.dropLast()))
     }
 
-    private static func stagingLocations(host: String, remotePath: String, fileName: String) throws -> (directory: URL, file: URL) {
-        let directory = try RemoteEditCache.stagingDirectoryURL(host: host, remotePath: remotePath)
+    private static func stagingLocations(host: String, remotePath: String, fileName: String, configPath: String?) throws -> (directory: URL, file: URL) {
+        let directory = try RemoteEditCache.stagingDirectoryURL(host: cacheHostIdentity(host: host, configPath: configPath), remotePath: remotePath)
         return (directory, directory.appendingPathComponent(fileName, isDirectory: false))
     }
 
@@ -353,11 +390,11 @@ final class RemoteFileEditCoordinator: ObservableObject {
     }
 }
 
-private final class DirectoryChangeWatcher {
+final class DirectoryChangeWatcher {
     private let source: DispatchSourceFileSystemObject
-    private let onChange: () -> Void
+    private let onChange: @Sendable () -> Void
 
-    init?(directoryURL: URL, onChange: @escaping () -> Void) {
+    init?(directoryURL: URL, onChange: @escaping @Sendable () -> Void) {
         let fd = open(directoryURL.path, O_EVTONLY)
         guard fd >= 0 else { return nil }
         self.onChange = onChange
@@ -382,4 +419,18 @@ private final class DirectoryChangeWatcher {
 extension Notification.Name {
     static let porterRemoteEditSyncFailed = Notification.Name("porter.remoteEditSyncFailed")
     static let porterRemoteEditSyncSucceeded = Notification.Name("porter.remoteEditSyncSucceeded")
+}
+
+/// Tracks the revision acknowledged by a completed transfer, rather than the latest local save.
+struct RemoteEditSyncRevision {
+    private(set) var syncedModificationDate: Date?
+
+    mutating func didUpload(modificationDateAtStart: Date?) {
+        syncedModificationDate = modificationDateAtStart
+    }
+
+    func needsUpload(modificationDate: Date?) -> Bool {
+        guard let modificationDate else { return false }
+        return modificationDate != syncedModificationDate
+    }
 }

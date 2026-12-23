@@ -16,7 +16,7 @@ enum ITermLaunchConfiguration {
             return .failed("未检测到 iTerm2。请安装后重试。")
         }
 
-        let quotedCommand = appleScriptQuoted(command)
+        let quotedCommand = AppleScriptString.quoted(command)
         let script = """
         tell application id "\(bundleIdentifier)"
             activate
@@ -40,7 +40,4 @@ enum ITermLaunchConfiguration {
         return .success
     }
 
-    private static func appleScriptQuoted(_ value: String) -> String {
-        "\"\(value.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))\""
-    }
 }

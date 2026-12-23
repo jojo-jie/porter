@@ -1,8 +1,10 @@
+import PorterCore
 import SwiftUI
 
 struct RemoteListingRow: View, Equatable {
     let entry: RemoteListingEntry
     let isSelected: Bool
+    let actionsDisabled: Bool
     let isHovered: Bool
     let isDownloading: Bool
     let isEditing: Bool
@@ -44,7 +46,7 @@ struct RemoteListingRow: View, Equatable {
                         isEditing: isEditing,
                         isRenaming: isRenaming,
                         isDeleting: isDeleting,
-                        isDisabled: isBusy,
+                        isDisabled: isBusy || actionsDisabled,
                         onEdit: onEdit,
                         onDownload: onDownload,
                         onRename: onRename,
@@ -52,14 +54,14 @@ struct RemoteListingRow: View, Equatable {
                     )
                 }
             }
-            .frame(width: showsEditAction ? 148 : 118, alignment: .center)
+            .frame(width: 148, alignment: .center)
         }
         .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.vertical, 7)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(isHighlighted ? Color.porterSidebarRowHighlight : Color.clear)
+                .fill(isSelected ? Color.porterAccent.opacity(0.12) : (isHovered ? Color.porterSidebarRowHighlight : Color.clear))
         )
         .contentShape(Rectangle())
         .transaction { $0.disablesAnimations = true }
@@ -76,13 +78,15 @@ struct RemoteListingRow: View, Equatable {
 
                 VStack(alignment: .leading, spacing: 2) {
                     Text(entry.name)
-                        .font(.system(.body, design: .default))
+                        .font(.system(size: 13, weight: entry.isDirectory ? .medium : .regular))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
                         .foregroundStyle(entry.navigable || entry.name == ".." ? Color.primary : Color.secondary)
 
                     if !entry.permissions.isEmpty {
                         Text(entry.permissions)
                             .font(.system(.caption2, design: .monospaced))
-                            .foregroundStyle(.quaternary)
+                            .foregroundStyle(.tertiary)
                     }
                 }
                 .multilineTextAlignment(.leading)
@@ -92,21 +96,22 @@ struct RemoteListingRow: View, Equatable {
             .frame(maxWidth: .infinity, alignment: .leading)
 
             Text(entry.modifiedDisplay)
-                .font(.system(.callout, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .frame(width: 150, alignment: .leading)
+                .frame(width: 130, alignment: .leading)
                 .lineLimit(1)
 
             Text(entry.sizeDisplay)
-                .font(.system(.callout, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
-                .frame(width: 88, alignment: .trailing)
+                .frame(width: 72, alignment: .trailing)
                 .lineLimit(1)
 
             Text(entry.kindLabel)
-                .font(.system(.callout))
+                .font(.system(size: 11))
+                .padding(.leading, 10)
                 .foregroundStyle(.tertiary)
-                .frame(width: 72, alignment: .leading)
+                .frame(width: 64, alignment: .leading)
                 .lineLimit(1)
         }
     }
@@ -114,6 +119,7 @@ struct RemoteListingRow: View, Equatable {
     nonisolated static func == (lhs: RemoteListingRow, rhs: RemoteListingRow) -> Bool {
         lhs.entry == rhs.entry
             && lhs.isSelected == rhs.isSelected
+            && lhs.actionsDisabled == rhs.actionsDisabled
             && lhs.isHovered == rhs.isHovered
             && lhs.isDownloading == rhs.isDownloading
             && lhs.isEditing == rhs.isEditing

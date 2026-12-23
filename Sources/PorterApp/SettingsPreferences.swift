@@ -131,7 +131,7 @@ enum SettingsSection: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .appearance: return "调整 Porter 的主题外观。"
-        case .transfer: return "上传时若远端已有同名文件或目录时的处理方式。"
+        case .transfer: return "传输引擎、上传冲突策略与最近传输记录。"
         case .terminal: return "选择在主窗口点击「打开终端」时使用的终端应用。"
         case .configuration: return "OpenSSH 配置、本机默认下载目录与远程编辑缓存；每台主机的远端目录仍在主窗口设置。"
         }

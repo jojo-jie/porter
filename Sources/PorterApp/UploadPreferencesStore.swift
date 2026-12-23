@@ -18,7 +18,7 @@ enum UploadConflictStrategy: String, CaseIterable, Identifiable {
     var subtitle: String {
         switch self {
         case .overwrite:
-            return "SFTP put 直接覆盖同名文件或目录，不弹确认。"
+            return "上传前检查同名项目，确认后覆盖同名文件；目录中的同名文件也可能被覆盖。"
         case .skip:
             return "远端已存在同名项时不上传，并在结果中列出已跳过项。"
         }

@@ -21,6 +21,10 @@ let package = Package(
         .executableTarget(
             name: "PorterPathValidation",
             dependencies: ["PorterCore"]
+        ),
+        .testTarget(
+            name: "PorterAppTests",
+            dependencies: ["PorterApp"]
         )
     ]
 )

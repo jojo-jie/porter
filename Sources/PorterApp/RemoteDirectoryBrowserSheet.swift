@@ -6,6 +6,9 @@ import SwiftUI
 struct RemoteDirectoryBrowserSheet: View {
     @EnvironmentObject var downloadPreferences: DownloadPreferencesStore
     @EnvironmentObject var remoteFileEditCoordinator: RemoteFileEditCoordinator
+    @EnvironmentObject var remoteBookmarkStore: RemoteBookmarkStore
+    @EnvironmentObject var terminalPreferences: TerminalPreferencesStore
+    @EnvironmentObject var transferHistory: TransferHistoryStore
     @ObservedObject var browser: RemoteDirectoryBrowserModel
     @Binding var boundPath: String
     let onDismiss: () -> Void
@@ -20,25 +23,75 @@ struct RemoteDirectoryBrowserSheet: View {
         let entry: RemoteListingEntry
     }
 
-    enum NewItemKind {
-        case folder
-        case file
-    }
-
     struct NewItemPrompt: Identifiable {
         let id = UUID()
-        let kind: NewItemKind
+        let kind: RemoteItemMutationService.NewItemKind
     }
 
-    @State var selectedName: String?
-    @State var filterText = ""
+    struct LogTailPreview: Identifiable {
+        let id = UUID()
+        let fileName: String
+        let remotePath: String
+        let content: String
+    }
+
+    typealias ListingSortField = RemoteDirectoryBrowserModel.ListingSortField
+    typealias ListingSortDirection = RemoteDirectoryBrowserModel.ListingSortDirection
+
+    var filterText: String {
+        get { browser.filterText }
+        nonmutating set { browser.filterText = newValue }
+    }
+    var sortField: ListingSortField {
+        get { browser.sortField }
+        nonmutating set { browser.sortField = newValue }
+    }
+    var sortDirection: ListingSortDirection {
+        get { browser.sortDirection }
+        nonmutating set { browser.sortDirection = newValue }
+    }
+
+    @State var selection = RemoteDirectorySelection()
+    var selectedName: String? {
+        get { selection.anchor }
+        nonmutating set {
+            selection = RemoteDirectorySelection()
+            if let newValue { selection.select(newValue, orderedNames: [newValue]) }
+        }
+    }
     @State var listRefreshSpin = 0
     @State var hoveredName: String?
     @State var rowClickTracker = RemoteListingClickTracker()
-    @State var downloadingNames: Set<String> = []
+    @State var downloadingPaths: Set<String> = []
+    @State var downloadTask: Task<Void, Never>?
+    @State var downloadProgress: SFTPTransferProgress?
+    @State var downloadBatchID = UUID()
+    @State var downloadItemIndex = 0
+    @State var downloadItemCount = 0
+    @State var downloadRoute: DownloadRoute?
+    @State var downloadCompletedCount = 0
+    @State var downloadCancelledCount = 0
+    @State var stoppingDownload = false
+    @State var failedDownloads: [BrowserDownloadRequest] = []
+    @State var downloadFailureMessages: [String] = []
+    @State var showingDownloadErrors = false
+    var downloadingNames: Set<String> {
+        Set(browser.entries.filter { downloadingPaths.contains(browser.remotePath(for: $0)) }.map(\.name))
+    }
+    @State var tailingNames: Set<String> = []
     @State var renamingNames: Set<String> = []
     @State var deletingNames: Set<String> = []
     @State var footerStatusMessage: String?
+    @State var diskSpaceStatus: String?
+    @State var isRefreshingDiskSpace = false
+    @State var remoteSearchResults: [RemoteSearchResult]?
+    @State var remoteSearchQuery: String?
+    @State var isSearchingRemote = false
+    @State var remoteSearchTask: Task<Void, Never>?
+    @State var searchRequestID = UUID()
+    @State var diskSpaceRequestID = UUID()
+    @State var lastDownloadedURL: URL?
+    @State var logTailPreview: LogTailPreview?
     @State var pendingRenamePrompt: RenamePrompt?
     @State var pendingDeleteConfirmation: DeleteConfirmation?
     @State var pendingNewItemPrompt: NewItemPrompt?
@@ -50,6 +103,7 @@ struct RemoteDirectoryBrowserSheet: View {
     @State var renameCardShakePhase: CGFloat = 0
     @State var newItemCardShakePhase: CGFloat = 0
     @State var isCreatingNewItem = false
+    @FocusState var isFilterFocused: Bool
     @FocusState var isRenamePromptFocused: Bool
     @FocusState var isNewItemPromptFocused: Bool
 
@@ -79,8 +133,10 @@ struct RemoteDirectoryBrowserSheet: View {
                     .fill(Color.porterBorder)
                     .frame(height: 1)
 
+                downloadStatusBar
                 footerBar
             }
+            .disabled(pendingRenamePrompt != nil || pendingDeleteConfirmation != nil || pendingNewItemPrompt != nil || logTailPreview != nil)
 
             if let pendingRenamePrompt {
                 renamePromptOverlay(pendingRenamePrompt)
@@ -96,8 +152,13 @@ struct RemoteDirectoryBrowserSheet: View {
                 newItemPromptOverlay(pendingNewItemPrompt)
                     .transition(.opacity.combined(with: .scale(scale: 0.98)))
             }
+
+            if let logTailPreview {
+                logTailPreviewOverlay(logTailPreview)
+                    .transition(.opacity.combined(with: .scale(scale: 0.98)))
+            }
         }
-        .frame(width: 680, height: 520)
+        .frame(width: 740, height: 560)
         .background(Color.porterCanvas)
         .animation(.easeOut(duration: 0.16), value: pendingRenamePrompt?.id)
         .animation(.easeOut(duration: 0.16), value: pendingDeleteConfirmation?.id)
@@ -114,9 +175,26 @@ struct RemoteDirectoryBrowserSheet: View {
         .task {
             await browser.refreshList()
         }
+        .task(id: browser.segments) {
+            await refreshDiskSpace()
+        }
+        .onDisappear {
+            browser.cancelListing()
+            downloadTask?.cancel()
+            downloadBatchID = UUID()
+            clearRemoteSearchResults()
+            diskSpaceRequestID = UUID()
+        }
         .onChange(of: browser.segments) { _, _ in
             filterText = ""
             selectedName = nil
+            clearRemoteSearchResults()
+            hoveredName = nil
+            rowClickTracker = RemoteListingClickTracker()
+            footerStatusMessage = nil
+        }
+        .onChange(of: browser.displayedEntries) { _, entries in
+            selection.retain(Set(entries.map(\.name)))
         }
         .onChange(of: pendingRenamePrompt?.id) { _, _ in
             renamePromptErrorText = nil
@@ -139,7 +217,7 @@ struct RemoteDirectoryBrowserSheet: View {
         guard !downloadingNames.contains(entry.name),
               !renamingNames.contains(entry.name),
               !deletingNames.contains(entry.name),
-              !remoteFileEditCoordinator.isBusy(host: browser.hostAlias, remotePath: remotePath)
+              !remoteFileEditCoordinator.isBusy(host: browser.hostAlias, remotePath: remotePath, configPath: browser.configPath)
         else { return }
 
         footerStatusMessage = "正在准备编辑：\(entry.name)…"
@@ -148,53 +226,168 @@ struct RemoteDirectoryBrowserSheet: View {
             let result = await remoteFileEditCoordinator.beginEdit(
                 host: browser.hostAlias,
                 remotePath: remotePath,
-                fileName: entry.name
+                fileName: entry.name,
+                configPath: browser.configPath
             )
             footerStatusMessage = result
         }
     }
 
-    func chooseDestinationAndDownload(_ entry: RemoteListingEntry) {
-        guard !downloadingNames.contains(entry.name), !deletingNames.contains(entry.name) else { return }
-        let remotePath = browser.remotePath(for: entry)
-        guard !remoteFileEditCoordinator.isBusy(host: browser.hostAlias, remotePath: remotePath) else { return }
-
-        let destination: URL
-        if let defaultDirectory = downloadPreferences.resolvedDirectoryURL {
-            destination = defaultDirectory
-        } else {
-            let panel = NSOpenPanel()
-            panel.title = "选择下载保存目录"
-            panel.prompt = "下载到此目录"
-            panel.canChooseFiles = false
-            panel.canChooseDirectories = true
-            panel.canCreateDirectories = true
-            panel.allowsMultipleSelection = false
-            let expanded = (downloadPreferences.downloadDirectoryPath as NSString).expandingTildeInPath
-            if !expanded.isEmpty, FileManager.default.fileExists(atPath: expanded) {
-                panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
-            }
-
-            guard panel.runModal() == .OK, let chosen = panel.url else { return }
-            destination = chosen
+    func performRemoteSearch() {
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !query.isEmpty else {
+            footerStatusMessage = "请输入搜索关键词。"
+            return
         }
+        guard !isSearchingRemote else { return }
 
-        downloadingNames.insert(entry.name)
-        footerStatusMessage = "正在下载：\(entry.name)"
+        isSearchingRemote = true
+        remoteSearchResults = nil
+        remoteSearchQuery = query
+        footerStatusMessage = "正在远端搜索：\(query)…"
+
+        let host = browser.hostAlias
+        let directory = currentDirectoryPathForActions
+        let requestID = UUID()
+        searchRequestID = requestID
+        let segments = browser.segments
+        remoteSearchTask = Task {
+            let result = await RemoteSearchService.search(host: host, directory: directory, query: query, configPath: browser.configPath)
+            guard !Task.isCancelled, searchRequestID == requestID, browser.segments == segments else { return }
+            remoteSearchTask = nil
+            isSearchingRemote = false
+            footerStatusMessage = result.message
+            remoteSearchResults = result.value ?? []
+        }
+    }
+
+    func clearRemoteSearchResults() {
+        remoteSearchTask?.cancel()
+        remoteSearchTask = nil
+        searchRequestID = UUID()
+        isSearchingRemote = false
+        remoteSearchResults = nil
+        remoteSearchQuery = nil
+    }
+
+    func openSearchResult(_ result: RemoteSearchResult) {
+        let resolved = RemotePathCodec.resolve(result.path, against: browser.segments)
+        let target = RemotePathCodec.parent(of: resolved) ?? resolved
+        withoutAnimation {
+            selectedName = resolved.last
+        }
+        browser.replacePathAndReload(target)
+    }
+
+    func revealLastDownloadInFinder() {
+        guard let lastDownloadedURL else { return }
+        NSWorkspace.shared.activateFileViewerSelecting([lastDownloadedURL])
+    }
+
+    func beginLogTail(_ entry: RemoteListingEntry) {
+        guard showsEditAction(for: entry), !tailingNames.contains(entry.name) else { return }
+        let remotePath = browser.remotePath(for: entry)
+        guard !remoteFileEditCoordinator.isBusy(host: browser.hostAlias, remotePath: remotePath, configPath: browser.configPath) else { return }
+
+        tailingNames.insert(entry.name)
+        footerStatusMessage = "正在读取尾部：\(entry.name)…"
 
         Task {
-            let result = await RemoteDownloader.download(
+            let result = await RemoteLogTailService.tail(
                 host: browser.hostAlias,
                 remotePath: remotePath,
-                destinationDirectory: destination,
-                remoteIsDirectory: entry.isDirectory
+                configPath: browser.configPath
             )
-            downloadingNames.remove(entry.name)
-            footerStatusMessage = result
+            tailingNames.remove(entry.name)
+            footerStatusMessage = result.message
+            if let content = result.value {
+                logTailPreview = LogTailPreview(
+                    fileName: entry.name,
+                    remotePath: remotePath,
+                    content: content.isEmpty ? "（文件尾部为空）" : content
+                )
+            }
         }
     }
 
-    func beginNewItem(_ kind: NewItemKind) {
+    func closeLogTailPreview() {
+        logTailPreview = nil
+    }
+
+    func refreshDiskSpace() async {
+        let requestID = UUID()
+        diskSpaceRequestID = requestID
+        let segments = browser.segments
+        diskSpaceStatus = nil
+        isRefreshingDiskSpace = true
+        // Let rapid navigation settle before launching another SSH process.
+        do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+        let result = await RemoteDiskSpaceCache.shared.fetch(
+            .init(configPath: browser.configPath, host: browser.hostAlias, directory: browser.currentLogicalPath)
+        )
+        guard !Task.isCancelled, diskSpaceRequestID == requestID, browser.segments == segments else { return }
+        isRefreshingDiskSpace = false
+        diskSpaceStatus = result.value
+    }
+
+    var currentDirectoryPathForActions: String {
+        browser.resolvedPWD.isEmpty ? browser.currentLogicalPath : browser.resolvedPWD
+    }
+
+    func copyToPasteboard(_ value: String, statusMessage: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        footerStatusMessage = statusMessage
+    }
+
+    func copyRemotePath(_ path: String) {
+        copyToPasteboard(path, statusMessage: "已复制远端路径：\(path)")
+    }
+
+    func copySSHCDCommand(remotePath: String) {
+        let command = PorterSSHInteractiveCommand.localShellInvocation(
+            hostAlias: browser.hostAlias,
+            remotePath: remotePath
+        )
+        copyToPasteboard(command, statusMessage: "已复制 SSH cd 命令。")
+    }
+
+    func openTerminal(at remotePath: String) {
+        let command = PorterSSHInteractiveCommand.localShellInvocation(
+            hostAlias: browser.hostAlias,
+            remotePath: remotePath
+        )
+        footerStatusMessage = "正在打开终端：\(remotePath)"
+
+        Task { @MainActor in
+            switch await ExternalTerminalLauncher.openSSHSession(
+                app: terminalPreferences.selectedApp,
+                command: command,
+                hostLabel: browser.hostAlias
+            ) {
+            case .success(let statusMessage):
+                footerStatusMessage = statusMessage ?? "已在终端打开：\(remotePath)"
+            case .failed(let message):
+                footerStatusMessage = "无法打开终端：\(message)"
+                ExternalTerminalLauncher.showFailureAlert(message)
+            }
+        }
+    }
+
+    func openTerminalForCurrentDirectory() {
+        openTerminal(at: currentDirectoryPathForActions)
+    }
+
+    func toggleSort(_ field: ListingSortField) {
+        if sortField == field {
+            sortDirection = sortDirection.toggled
+        } else {
+            sortField = field
+            sortDirection = .ascending
+        }
+    }
+
+    func beginNewItem(_ kind: RemoteItemMutationService.NewItemKind) {
         guard canMutateCurrentDirectory else { return }
         newItemDraftName = ""
         newItemPromptErrorText = nil
@@ -245,48 +438,29 @@ struct RemoteDirectoryBrowserSheet: View {
         newItemPromptErrorText = nil
     }
 
-    func performCreateNewItem(name: String, kind: NewItemKind) {
+    func performCreateNewItem(name: String, kind: RemoteItemMutationService.NewItemKind) {
+        guard canMutateCurrentDirectory else { return }
+        let directorySegments = browser.segments
         let remotePath = browser.remotePathInCurrentDirectory(named: name)
-        let commandLine: String =
-            switch kind {
-            case .folder:
-                RemoteShellPath.createDirectoryShellCommand(path: remotePath)
-            case .file:
-                RemoteShellPath.createEmptyFileShellCommand(path: remotePath)
-            }
-        let bash = """
-        set -e
-        \(commandLine)
-        """
         let host = browser.hostAlias
-        let kindLabel = kind == .folder ? "文件夹" : "空文件"
 
         isCreatingNewItem = true
-        footerStatusMessage = "正在新建\(kindLabel)：\(name)…"
+        footerStatusMessage = "正在新建\(kind.label)：\(name)…"
 
         Task {
-            let (exitCode, output) = await Task.detached(priority: .userInitiated) {
-                RemoteSSH.run(host: host, bash: bash)
-            }.value
+            let result = await RemoteItemMutationService.createItem(
+                host: host,
+                remotePath: remotePath,
+                kind: kind,
+                name: name
+            )
             isCreatingNewItem = false
-            if exitCode == 0 {
-                footerStatusMessage = "已新建\(kindLabel)：\(name)"
+            footerStatusMessage = result.message
+            if result.succeeded {
+                browser.invalidateListingCache(for: directorySegments)
+                guard browser.segments == directorySegments else { return }
                 selectedName = name
-                browser.invalidateCurrentListingCache()
                 await browser.refreshList(force: true)
-            } else if exitCode == 2 {
-                footerStatusMessage = "无法新建：「\(name)」已存在于当前目录。"
-            } else {
-                let tail = output
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "\r\n", with: "\n")
-                let snippet =
-                    tail.split(separator: "\n", omittingEmptySubsequences: false)
-                        .prefix(4)
-                        .joined(separator: "\n")
-                footerStatusMessage = snippet.isEmpty
-                    ? "新建失败（退出码 \(exitCode)）。"
-                    : "新建失败（退出码 \(exitCode)）：\n\(snippet)"
             }
         }
     }
@@ -296,7 +470,8 @@ struct RemoteDirectoryBrowserSheet: View {
         if let blockMessage = remoteFileEditCoordinator.remoteMutationBlockMessage(
             host: browser.hostAlias,
             remotePath: remotePath,
-            fileName: entry.name
+            fileName: entry.name,
+            configPath: browser.configPath
         ) {
             footerStatusMessage = blockMessage
             return
@@ -381,40 +556,37 @@ struct RemoteDirectoryBrowserSheet: View {
     }
 
     func performRename(_ entry: RemoteListingEntry, to newName: String) {
+        guard canMutateCurrentDirectory else { return }
+        if let message = remoteFileEditCoordinator.remoteMutationBlockMessage(
+            host: browser.hostAlias, remotePath: browser.remotePath(for: entry),
+            fileName: entry.name, configPath: browser.configPath
+        ) {
+            footerStatusMessage = message
+            return
+        }
+        let directorySegments = browser.segments
         let oldPath = browser.remotePath(for: entry)
         let newPath = browser.remotePathInCurrentDirectory(named: newName)
-        let bash = """
-        set -e
-        \(RemoteShellPath.moveItemShellCommand(from: oldPath, to: newPath))
-        """
         let host = browser.hostAlias
 
         renamingNames.insert(entry.name)
         footerStatusMessage = "正在重命名：\(entry.name)…"
 
         Task {
-            let (exitCode, output) = await Task.detached(priority: .userInitiated) {
-                RemoteSSH.run(host: host, bash: bash)
-            }.value
+            let result = await RemoteItemMutationService.renameItem(
+                host: host,
+                oldPath: oldPath,
+                newPath: newPath,
+                oldName: entry.name,
+                newName: newName
+            )
             renamingNames.remove(entry.name)
-            if exitCode == 0 {
-                footerStatusMessage = "重命名完成：\(entry.name) → \(newName)"
-                if selectedName == entry.name {
-                    selectedName = newName
-                }
-                browser.invalidateCurrentListingCache()
+            footerStatusMessage = result.message
+            if result.succeeded {
+                browser.invalidateListingCache(for: directorySegments)
+                guard browser.segments == directorySegments else { return }
+                selection.replace(entry.name, with: newName)
                 await browser.refreshList(force: true)
-            } else {
-                let tail = output
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "\r\n", with: "\n")
-                let snippet =
-                    tail.split(separator: "\n", omittingEmptySubsequences: false)
-                        .prefix(4)
-                        .joined(separator: "\n")
-                footerStatusMessage = snippet.isEmpty
-                    ? "重命名失败（退出码 \(exitCode)）。"
-                    : "重命名失败（退出码 \(exitCode)）：\n\(snippet)"
             }
         }
     }
@@ -424,7 +596,8 @@ struct RemoteDirectoryBrowserSheet: View {
         if let blockMessage = remoteFileEditCoordinator.remoteMutationBlockMessage(
             host: browser.hostAlias,
             remotePath: remotePath,
-            fileName: entry.name
+            fileName: entry.name,
+            configPath: browser.configPath
         ) {
             footerStatusMessage = blockMessage
             return
@@ -447,11 +620,16 @@ struct RemoteDirectoryBrowserSheet: View {
     }
 
     func performDelete(_ entry: RemoteListingEntry) {
+        guard canMutateCurrentDirectory else { return }
+        if let message = remoteFileEditCoordinator.remoteMutationBlockMessage(
+            host: browser.hostAlias, remotePath: browser.remotePath(for: entry),
+            fileName: entry.name, configPath: browser.configPath
+        ) {
+            footerStatusMessage = message
+            return
+        }
+        let directorySegments = browser.segments
         let path = browser.remotePath(for: entry)
-        let bash = """
-        set -e
-        \(RemoteShellPath.removeItemShellCommand(path: path, recursive: entry.isDirectory))
-        """
         let host = browser.hostAlias
         let name = entry.name
 
@@ -459,28 +637,19 @@ struct RemoteDirectoryBrowserSheet: View {
         footerStatusMessage = "正在删除：\(name)…"
 
         Task {
-            let (exitCode, output) = await Task.detached(priority: .userInitiated) {
-                RemoteSSH.run(host: host, bash: bash)
-            }.value
+            let result = await RemoteItemMutationService.deleteItem(
+                host: host,
+                remotePath: path,
+                isDirectory: entry.isDirectory,
+                name: name
+            )
             deletingNames.remove(name)
-            if exitCode == 0 {
-                footerStatusMessage = "删除完成：\(name)"
-                if selectedName == name {
-                    selectedName = nil
-                }
-                browser.invalidateCurrentListingCache()
+            footerStatusMessage = result.message
+            if result.succeeded {
+                browser.invalidateListingCache(for: directorySegments)
+                guard browser.segments == directorySegments else { return }
+                selection.replace(name, with: nil)
                 await browser.refreshList(force: true)
-            } else {
-                let tail = output
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                    .replacingOccurrences(of: "\r\n", with: "\n")
-                let snippet =
-                    tail.split(separator: "\n", omittingEmptySubsequences: false)
-                        .prefix(4)
-                        .joined(separator: "\n")
-                footerStatusMessage = snippet.isEmpty
-                    ? "删除失败（退出码 \(exitCode)）。"
-                    : "删除失败（退出码 \(exitCode)）：\n\(snippet)"
             }
         }
     }

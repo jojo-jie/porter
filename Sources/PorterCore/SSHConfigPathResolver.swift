@@ -2,6 +2,21 @@ import Foundation
 
 public enum SSHConfigPathResolver {
     public static let defaultConfigPath = "~/.ssh/config"
+    public static let preferenceKey = "porter.sshConfigPath"
+
+    public static var preferredConfigPath: String? {
+        UserDefaults.standard.string(forKey: preferenceKey)
+    }
+
+    /// Leave the default unset so OpenSSH still loads both user and system config.
+    /// Custom paths are individual argv elements, never interpolated into shell code.
+    public static func commandLineArguments(forConfigPath path: String?) -> [String] {
+        guard let path, !path.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return [] }
+        let url = resolvedFileURL(forConfigPath: path).standardizedFileURL
+        let defaultURL = resolvedFileURL(forConfigPath: defaultConfigPath).standardizedFileURL
+        guard url != defaultURL else { return [] }
+        return ["-F", url.path]
+    }
 
     public static func expandTilde(_ path: String) -> String {
         let trimmed = path.trimmingCharacters(in: .whitespacesAndNewlines)

@@ -1,4 +1,5 @@
 import AppKit
+import PorterCore
 import SwiftUI
 
 @main
@@ -9,11 +10,18 @@ struct PorterApp: App {
     @StateObject private var downloadPreferences = DownloadPreferencesStore()
     @StateObject private var sshConfigPreferences = SSHConfigPreferencesStore()
     @StateObject private var remoteFileEditCoordinator = RemoteFileEditCoordinator()
+    @StateObject private var remoteBookmarkStore = RemoteBookmarkStore()
+    @StateObject private var transferHistoryStore = TransferHistoryStore()
+    @StateObject private var hostOrder = HostOrderStore()
+    @StateObject private var recentHostStore = RecentHostStore()
+    @StateObject private var hostNotesStore = HostNotesStore()
 
     init() {
         // 从 swift run / 终端直接启动裸可执行文件时，默认可能不注册为“普通应用”，
         // 导致 Dock 与 ⌘+Tab 中不可见；显式设为 regular 并随后台激活到前台。
         NSApplication.shared.setActivationPolicy(.regular)
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification,
+            object: nil, queue: nil) { _ in PorterSSHTransferSession.closeIdleSessions() }
     }
 
     var body: some Scene {
@@ -25,6 +33,11 @@ struct PorterApp: App {
                 .environmentObject(downloadPreferences)
                 .environmentObject(sshConfigPreferences)
                 .environmentObject(remoteFileEditCoordinator)
+                .environmentObject(remoteBookmarkStore)
+                .environmentObject(transferHistoryStore)
+                .environmentObject(hostOrder)
+                .environmentObject(recentHostStore)
+                .environmentObject(hostNotesStore)
                 .onAppear {
                     NSApplication.shared.activate(ignoringOtherApps: true)
                 }
@@ -75,12 +88,12 @@ private struct PorterAppCommands: Commands {
             Button("上一台主机") {
                 post(.porterSelectPreviousHost)
             }
-            .keyboardShortcut(.upArrow, modifiers: [])
+            .keyboardShortcut(.upArrow, modifiers: [.command, .option])
 
             Button("下一台主机") {
                 post(.porterSelectNextHost)
             }
-            .keyboardShortcut(.downArrow, modifiers: [])
+            .keyboardShortcut(.downArrow, modifiers: [.command, .option])
         }
     }
 

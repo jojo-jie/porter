@@ -8,24 +8,22 @@ APP_DIR="$DIST_DIR/Porter.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
+HELPERS_DIR="$CONTENTS_DIR/Helpers"
+RUST_DIR="$ROOT_DIR/RustTransfer"
 ICONSET_DIR="$DIST_DIR/Porter.iconset"
 DMG_STAGING_DIR="$DIST_DIR/dmg"
 DMG_BACKGROUND_DIR="$DMG_STAGING_DIR/.background"
 DMG_BACKGROUND_PATH="$DMG_BACKGROUND_DIR/background.png"
 DMG_TEMP_PATH="$DIST_DIR/Porter-rw.dmg"
 DMG_PATH="$DIST_DIR/Porter.dmg"
-MOUNT_ROOT=""
 VOLUME_PATH=""
 
 cleanup() {
     if [[ -n "$VOLUME_PATH" && -d "$VOLUME_PATH" ]]; then
         hdiutil detach "$VOLUME_PATH" -quiet || true
     fi
-    if [[ -n "$MOUNT_ROOT" && -d "$MOUNT_ROOT" ]]; then
-        rmdir "$MOUNT_ROOT" || true
-    fi
+    rm -rf "$DMG_STAGING_DIR" "$ICONSET_DIR"
 }
-trap cleanup EXIT
 
 if [[ -z "${DEVELOPER_DIR:-}" && -d /Applications/Xcode.app/Contents/Developer ]]; then
     export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
@@ -33,14 +31,24 @@ fi
 
 export CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$ROOT_DIR/.build/module-cache}"
 
-rm -rf "$DIST_DIR"
-mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$DMG_STAGING_DIR" "$DMG_BACKGROUND_DIR"
+if [[ -L "$DIST_DIR" ]]; then
+    echo "Refusing to package into a symlinked dist directory" >&2
+    exit 1
+fi
+# Build the native helper before replacing the previous app.
+cargo build --release --locked --manifest-path "$RUST_DIR/Cargo.toml" --target-dir "$RUST_DIR/target"
+mkdir -p "$DIST_DIR"
+trap cleanup EXIT
+rm -rf "$APP_DIR" "$DMG_STAGING_DIR" "$ICONSET_DIR"
+rm -f "$DMG_TEMP_PATH"
+mkdir -p "$HELPERS_DIR" "$MACOS_DIR" "$RESOURCES_DIR" "$DMG_STAGING_DIR" "$DMG_BACKGROUND_DIR"
 
 swift build -c release --product Porter --scratch-path "$ROOT_DIR/.build"
 swift "$ROOT_DIR/Scripts/render-icon.swift" "$ICONSET_DIR"
 swift "$ROOT_DIR/Scripts/render-dmg-background.swift" "$DMG_BACKGROUND_PATH"
 iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/Porter.icns"
 
+install -m 755 "$RUST_DIR/target/release/porter-transfer" "$HELPERS_DIR/porter-transfer"
 cp "$BUILD_DIR/Porter" "$MACOS_DIR/Porter"
 cp "$ROOT_DIR/Packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
 
@@ -71,7 +79,9 @@ printf '%s\n' "$next_build" >"$BUILD_NUMBER_FILE"
 chmod +x "$MACOS_DIR/Porter"
 
 if command -v codesign >/dev/null 2>&1; then
-    codesign --force --deep --sign - "$APP_DIR"
+    codesign --force --sign - "$HELPERS_DIR/porter-transfer"
+    codesign --force --sign - "$APP_DIR"
+    codesign --verify --deep --strict "$APP_DIR"
 fi
 
 cp -R "$APP_DIR" "$DMG_STAGING_DIR/Porter.app"
@@ -115,6 +125,7 @@ VOLUME_PATH=""
 hdiutil convert "$DMG_TEMP_PATH" \
     -format UDZO \
     -imagekey zlib-level=9 \
+    -ov \
     -o "$DMG_PATH" \
     -quiet
 

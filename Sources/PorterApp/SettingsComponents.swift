@@ -3,6 +3,154 @@ import PorterCore
 import SwiftUI
 import UniformTypeIdentifiers
 
+struct TransferHistorySettingsCard: View {
+    var recordLimit: Int = 12
+    @EnvironmentObject private var transferHistory: TransferHistoryStore
+
+    private static let timestampFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return formatter
+    }()
+
+    var body: some View {
+        SettingCard {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("传输历史")
+                            .font(.system(.headline).weight(.semibold))
+                        Text(recordLimit < 100 ? "本机保留最近 100 条记录，此处显示最新 \(recordLimit) 条。" : "最近 100 条上传与下载记录，仅保存在本机。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    Spacer(minLength: 12)
+
+                    Button("清空") {
+                        transferHistory.clear()
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(transferHistory.records.isEmpty)
+                    .porterPointingHandCursor(!transferHistory.records.isEmpty)
+                }
+
+                if transferHistory.records.isEmpty {
+                    Text("暂无传输记录。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 10)
+                } else {
+                    let displayedRecords = Array(transferHistory.records.prefix(recordLimit))
+                    LazyVStack(spacing: 0) {
+                        ForEach(displayedRecords) { record in
+                            TransferHistoryRow(record: record, timestamp: Self.timestampFormatter.string(from: record.date))
+
+                            if record.id != displayedRecords.last?.id {
+                                Rectangle()
+                                    .fill(Color.porterBorder)
+                                    .frame(height: 1)
+                            }
+                        }
+                    }
+                    .background(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .fill(Color.porterSurface.opacity(0.55))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(Color.porterBorder, lineWidth: 1)
+                    )
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+}
+
+private struct TransferHistoryRow: View {
+    let record: TransferHistoryRecord
+    let timestamp: String
+
+    private var statusColor: Color {
+        switch record.outcome {
+        case .success: Color.green.opacity(0.9)
+        case .failure: Color.red.opacity(0.9)
+        case .cancelled: Color.secondary.opacity(0.9)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(spacing: 8) {
+                Text(record.operation.title)
+                    .font(.system(.caption).weight(.semibold))
+                    .foregroundStyle(Color.porterAccent)
+
+                Text(record.outcome.title)
+                    .font(.system(.caption).weight(.medium))
+                    .foregroundStyle(statusColor)
+
+                Text(record.host)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer(minLength: 8)
+
+                Text(timestamp)
+                    .font(.system(.caption2, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+
+            Text(record.remotePath)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+
+            Text(record.localPath)
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+
+            if record.operation == .upload, record.metrics != nil {
+                Text(record.message).font(.callout).lineLimit(2).textSelection(.enabled)
+            }
+            if let metrics = record.metrics {
+                Text(metricsLine(metrics))
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
+                if let reason = metrics.fallbackReason, !reason.isEmpty {
+                    Text(reason)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .textSelection(.enabled)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func metricsLine(_ metrics: TransferMetrics) -> String {
+        let scope = record.operation == .download ? "本批" : ""
+        var fields = [metrics.engineLabel, "\(scope)耗时 \(metrics.durationText)"]
+        if let speed = metrics.speedText { fields.append("\(scope)平均 \(speed)") }
+        return fields.joined(separator: " · ")
+    }
+}
+
 struct RemoteEditCacheSettingsCard: View {
     @EnvironmentObject private var remoteFileEditCoordinator: RemoteFileEditCoordinator
 
@@ -575,5 +723,31 @@ struct SettingCard<Content: View>: View {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(Color.porterBorder, lineWidth: 1)
             )
+    }
+}
+
+/// Reuses the settings history presentation without changing the active workspace.
+struct TransferHistorySheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(spacing: 16) {
+            HStack {
+                Text("传输记录")
+                    .font(.title2.weight(.semibold))
+                Spacer()
+                Button("完成") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+                    .buttonStyle(.bordered)
+                    .porterPointingHandCursor()
+            }
+            ScrollView {
+                TransferHistorySettingsCard(recordLimit: 100)
+            }
+        }
+        .padding(24)
+        .frame(width: 680, height: 480)
+        .background(Color.porterCanvas)
+        .tint(Color.porterAccent)
     }
 }

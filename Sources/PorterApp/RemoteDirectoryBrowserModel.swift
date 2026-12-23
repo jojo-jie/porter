@@ -3,25 +3,60 @@ import PorterCore
 
 @MainActor
 final class RemoteDirectoryBrowserModel: ObservableObject {
-    private struct CachedListing {
-        let pwd: String
-        let entries: [RemoteListingEntry]
-        let fetchedAt: Date
+    typealias ListingFetcher = @Sendable (String, String, [String]) async -> RemoteDirectoryListingResult
+
+    enum ListingSortField: String, CaseIterable, Sendable {
+        case name, modified, size, kind
+        var title: String {
+            switch self {
+            case .name: "名称"
+            case .modified: "修改时间"
+            case .size: "大小"
+            case .kind: "类型"
+            }
+        }
     }
 
-    private enum ListingParseResult: Sendable {
-        case success(pwd: String, entries: [RemoteListingEntry])
-        case invalidFormat
+    enum ListingSortDirection: Sendable {
+        case ascending, descending
+        var toggled: Self { self == .ascending ? .descending : .ascending }
     }
 
-    private static var listingCache: [String: CachedListing] = [:]
-    private static let listingCacheTTL: TimeInterval = 30
-    private static let listingCacheLimit = 100
+    private struct ListingCacheKey: Hashable {
+        let configPath: String?
+        let hostAlias: String
+        let path: String
+    }
+
+    private static var listingCache = RemoteListingCache<ListingCacheKey>()
+    private static var cacheExpiryTask: Task<Void, Never>?
+    static let backgroundProcessingThreshold = 1_000
 
     let hostAlias: String
+    let configPath: String?
 
     @Published private(set) var segments: [String]
-    @Published private(set) var entries: [RemoteListingEntry] = []
+    @Published private(set) var entries: [RemoteListingEntry] = [] {
+        didSet { rebuildSortedEntries(clearDisplayed: true) }
+    }
+    @Published private(set) var isProcessingEntries = false
+    @Published private(set) var displayedEntries: [RemoteListingEntry] = []
+    @Published var filterText = "" {
+        didSet { if filterText != oldValue { updateDisplayedEntries(debounce: true) } }
+    }
+    @Published var sortField: ListingSortField = .name {
+        didSet { if sortField != oldValue { rebuildSortedEntries() } }
+    }
+    @Published var sortDirection: ListingSortDirection = .ascending {
+        didSet { if sortDirection != oldValue { rebuildSortedEntries() } }
+    }
+    private var sortedEntries: [RemoteListingEntry] = []
+    private var sortTask: Task<Void, Never>?
+    private var filterTask: Task<Void, Never>?
+    private var sortRevision: UInt64 = 0
+    private var filterRevision: UInt64 = 0
+    private let fetchListing: ListingFetcher
+    private var listingTask: Task<Void, Never>?
     @Published private(set) var resolvedPWD: String = ""
     @Published var isLoading = false
     @Published var errorMessage: String?
@@ -37,7 +72,26 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
 
     var currentLogicalPath: String { RemotePathCodec.join(segments) }
 
-    init(hostAlias: String, initialPath: String) {
+    init(
+        hostAlias: String,
+        initialPath: String,
+        configPath: String? = SSHConfigPathResolver.preferredConfigPath,
+        fetchListing: ListingFetcher? = nil
+    ) {
+        self.configPath = configPath
+        self.fetchListing = fetchListing ?? { host, path, segments in
+            let cancellation = PorterSubprocessCancellation()
+            return await withTaskCancellationHandler {
+                await Task.detached(priority: .userInitiated) {
+                    RemoteDirectoryListingService.fetch(
+                        host: host, path: path, segmentsSnapshot: segments, sortEntries: false,
+                        cancellation: cancellation, configPath: configPath
+                    )
+                }.value
+            } onCancel: {
+                cancellation.cancel()
+            }
+        }
         self.hostAlias = hostAlias
         self.segments = RemotePathCodec.split(initialPath)
     }
@@ -55,7 +109,7 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
         futureSegments.removeAll()
         segments = newSegments
         syncHistoryFlags()
-        Task { await loadListing(for: newSegments, force: false) }
+        startListing(for: newSegments, force: false)
     }
 
     func goBack() {
@@ -63,7 +117,7 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
         futureSegments.insert(segments, at: 0)
         segments = prev
         syncHistoryFlags()
-        Task { await loadListing(for: prev, force: false) }
+        startListing(for: prev, force: false)
     }
 
     func goForward() {
@@ -72,7 +126,7 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
         pastSegments.append(segments)
         segments = next
         syncHistoryFlags()
-        Task { await loadListing(for: next, force: false) }
+        startListing(for: next, force: false)
     }
 
     func goToParent() {
@@ -114,28 +168,63 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
     }
 
     func refreshList(force: Bool = false) async {
-        await loadListing(for: segments, force: force)
+        guard !Task.isCancelled else { return }
+        guard let task = startListing(for: segments, force: force) else {
+            await waitForDisplayedEntries()
+            return
+        }
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     func invalidateCurrentListingCache() {
         Self.listingCache.removeValue(forKey: cacheKey(for: segments))
     }
 
-    private func loadListing(for segmentsSnapshot: [String], force: Bool) async {
-        if !force, applyCachedListingIfFresh(for: segmentsSnapshot) {
-            return
-        }
-        let requestID = beginListLoad()
-        await performListFetch(requestID: requestID, segmentsSnapshot: segmentsSnapshot)
+    func cancelListing() {
+        activeListRequestID &+= 1
+        listingTask?.cancel()
+        listingTask = nil
+        sortTask?.cancel()
+        filterTask?.cancel()
+        sortRevision &+= 1
+        filterRevision &+= 1
+        sortTask = nil
+        filterTask = nil
+        isProcessingEntries = false
+        isLoading = false
     }
 
-    private func cacheKey(for segments: [String]) -> String {
-        "\(hostAlias)\u{1F}|\(RemotePathCodec.join(segments))"
+    @discardableResult
+    private func startListing(for segmentsSnapshot: [String], force: Bool) -> Task<Void, Never>? {
+        listingTask?.cancel()
+        // Even a cache hit must invalidate an earlier in-flight network response.
+        let requestID = beginListLoad()
+        if !force, applyCachedListingIfFresh(for: segmentsSnapshot) {
+            listingTask = nil
+            return nil
+        }
+        // Never expose the previous directory's entries or resolved path under a new breadcrumb.
+        entries = []
+        resolvedPWD = ""
+        let task = Task { await performListFetch(requestID: requestID, segmentsSnapshot: segmentsSnapshot) }
+        listingTask = task
+        return task
+    }
+
+    func invalidateListingCache(for segments: [String]) {
+        Self.listingCache.removeValue(forKey: cacheKey(for: segments))
+    }
+
+    private func cacheKey(for segments: [String]) -> ListingCacheKey {
+        ListingCacheKey(configPath: configPath, hostAlias: hostAlias, path: RemotePathCodec.join(segments))
     }
 
     private func applyCachedListingIfFresh(for segmentsSnapshot: [String]) -> Bool {
-        guard let cached = Self.listingCache[cacheKey(for: segmentsSnapshot)] else { return false }
-        guard Date().timeIntervalSince(cached.fetchedAt) < Self.listingCacheTTL else { return false }
+        guard let cached = Self.listingCache.value(forKey: cacheKey(for: segmentsSnapshot)) else { return false }
         isLoading = false
         errorMessage = nil
         resolvedPWD = cached.pwd
@@ -144,69 +233,173 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
         return true
     }
 
-    private func storeListingCache(segmentsSnapshot: [String], pwd: String, entries: [RemoteListingEntry]) {
-        Self.listingCache[cacheKey(for: segmentsSnapshot)] = CachedListing(
-            pwd: pwd,
-            entries: entries,
-            fetchedAt: Date()
-        )
-        Self.pruneListingCacheIfNeeded()
+    private func storeListingCache(segmentsSnapshot: [String], pwd: String, entries: [RemoteListingEntry], estimatedBytes: Int) {
+        Self.listingCache.insert(pwd: pwd, entries: entries, estimatedBytes: estimatedBytes, forKey: cacheKey(for: segmentsSnapshot))
+        Self.scheduleCacheExpiry()
     }
 
-    private static func pruneListingCacheIfNeeded() {
-        guard listingCache.count > listingCacheLimit else { return }
-        let overflow = listingCache.count - listingCacheLimit
-        let staleKeys = listingCache
-            .sorted { $0.value.fetchedAt < $1.value.fetchedAt }
-            .prefix(overflow)
-            .map(\.key)
-        for key in staleKeys {
-            listingCache.removeValue(forKey: key)
+    private static func scheduleCacheExpiry() {
+        cacheExpiryTask?.cancel()
+        guard let expiry = listingCache.nextExpiry else { return }
+        cacheExpiryTask = Task {
+            do {
+                try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+            } catch { return }
+            listingCache.prune()
+            scheduleCacheExpiry()
         }
     }
 
     private func performListFetch(requestID: UInt64, segmentsSnapshot: [String]) async {
+        defer {
+            if requestID == activeListRequestID {
+                isLoading = false
+                listingTask = nil
+            }
+        }
         let host = hostAlias
         let path = RemotePathCodec.join(segmentsSnapshot)
-        let script = """
-        set -e
-        \(RemoteShellPath.changeDirectoryCommand(for: path))
-        pwd
-        printf '%s\\n' '___PORTER_LS_BEGIN___'
-        LC_ALL=C ls -la --time-style=long-iso 2>/dev/null || LC_ALL=C ls -la
-        """
+        let listingResult = await fetchListing(host, path, segmentsSnapshot)
 
-        let (exitCode, output) = await Task.detached(priority: .userInitiated) {
-            RemoteSSH.run(host: host, bash: script)
-        }.value
-
-        guard requestID == activeListRequestID else { return }
+        guard !Task.isCancelled, requestID == activeListRequestID, segmentsSnapshot == segments else { return }
+        listingTask = nil
 
         isLoading = false
         syncHistoryFlags()
 
-        if exitCode != 0 {
-            errorMessage = Self.humanReadableSSHFailure(exitCode: exitCode, output: output, attemptedPath: path)
-            entries = []
-            resolvedPWD = ""
-            return
-        }
-
-        let parseResult = await Task.detached(priority: .userInitiated) {
-            Self.parseListingOutput(output, segmentsSnapshot: segmentsSnapshot)
-        }.value
-
-        guard requestID == activeListRequestID else { return }
-
-        switch parseResult {
+        switch listingResult {
         case .invalidFormat:
             errorMessage = "无法解析远端目录列表，请改用路径输入。"
+            entries = []
+            resolvedPWD = ""
+        case .failure(let result):
+            errorMessage = result.message
             entries = []
             resolvedPWD = ""
         case .success(let pwd, let parsed):
             resolvedPWD = pwd
             entries = parsed
-            storeListingCache(segmentsSnapshot: segmentsSnapshot, pwd: pwd, entries: parsed)
+            let costTask = Task.detached(priority: .utility) { RemoteListingCache<ListingCacheKey>.estimatedBytes(for: parsed, pwd: pwd) }
+            let cost = await costTask.value
+            guard !Task.isCancelled, requestID == activeListRequestID else { return }
+            storeListingCache(segmentsSnapshot: segmentsSnapshot, pwd: pwd, entries: parsed, estimatedBytes: cost)
+            await waitForDisplayedEntries()
+        }
+    }
+
+    private func rebuildSortedEntries(clearDisplayed: Bool = false) {
+        sortTask?.cancel()
+        filterTask?.cancel()
+        sortRevision &+= 1
+        filterRevision &+= 1
+        let revision = sortRevision
+        let snapshot = entries
+        let field = sortField
+        let direction = sortDirection
+        if snapshot.count < Self.backgroundProcessingThreshold {
+            sortedEntries = Self.sorted(snapshot, field: field, direction: direction)
+            sortTask = nil
+            isProcessingEntries = false
+            updateDisplayedEntries()
+            return
+        }
+        // Changing only the sort must preserve visible rows and the current selection.
+        if clearDisplayed {
+            sortedEntries = []
+            displayedEntries = []
+        }
+        isProcessingEntries = true
+        let worker = Task.detached(priority: .userInitiated) {
+            Self.sorted(snapshot, field: field, direction: direction)
+        }
+        sortTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self, self.sortRevision == revision else { return }
+            self.sortedEntries = result
+            self.sortTask = nil
+            self.isProcessingEntries = false
+            self.updateDisplayedEntries()
+        }
+    }
+
+    private nonisolated static func sorted(
+        _ entries: [RemoteListingEntry], field: ListingSortField, direction: ListingSortDirection
+    ) -> [RemoteListingEntry] {
+        // A throwing comparator lets an obsolete sort release its snapshot promptly.
+        do {
+            return try entries.sorted { lhs, rhs in
+                try Task.checkCancellation()
+                if lhs.name == ".." || rhs.name == ".." { return lhs.name == ".." && rhs.name != ".." }
+                let comparison: ComparisonResult
+                switch field {
+                case .name:
+                    comparison = lhs.name.localizedStandardCompare(rhs.name)
+                case .modified:
+                    comparison = lhs.sortKey == rhs.sortKey
+                        ? lhs.name.localizedStandardCompare(rhs.name)
+                        : lhs.sortKey.localizedStandardCompare(rhs.sortKey)
+                case .size:
+                    let left = lhs.byteSize ?? 0
+                    let right = rhs.byteSize ?? 0
+                    comparison = left == right ? lhs.name.localizedStandardCompare(rhs.name)
+                        : (left < right ? .orderedAscending : .orderedDescending)
+                case .kind:
+                    comparison = lhs.kindLabel == rhs.kindLabel
+                        ? lhs.name.localizedStandardCompare(rhs.name)
+                        : lhs.kindLabel.localizedStandardCompare(rhs.kindLabel)
+                }
+                return comparison == (direction == .ascending ? .orderedAscending : .orderedDescending)
+            }
+        } catch {
+            return []
+        }
+    }
+
+    private func updateDisplayedEntries(debounce: Bool = false) {
+        filterTask?.cancel()
+        filterRevision &+= 1
+        let revision = filterRevision
+        let query = filterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let snapshot = sortedEntries
+        if snapshot.count < Self.backgroundProcessingThreshold || query.isEmpty {
+            displayedEntries = Self.filtered(snapshot, query: query)
+            filterTask = nil
+            isProcessingEntries = sortTask != nil
+            return
+        }
+        isProcessingEntries = true
+        let worker = Task.detached(priority: .userInitiated) {
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(120)) }
+                catch { return [RemoteListingEntry]() }
+            }
+            guard !Task.isCancelled else { return [] }
+            return Self.filtered(snapshot, query: query)
+        }
+        filterTask = Task { [weak self] in
+            let result = await withTaskCancellationHandler {
+                await worker.value
+            } onCancel: { worker.cancel() }
+            guard !Task.isCancelled, let self, self.filterRevision == revision else { return }
+            self.displayedEntries = result
+            self.filterTask = nil
+            self.isProcessingEntries = self.sortTask != nil
+        }
+    }
+
+    private nonisolated static func filtered(_ entries: [RemoteListingEntry], query: String) -> [RemoteListingEntry] {
+        guard !query.isEmpty else { return entries }
+        return entries.filter { !Task.isCancelled && ($0.name == ".." || $0.name.localizedCaseInsensitiveContains(query)) }
+    }
+
+    /// Wait until the current projection settles, including changes made while a worker was running.
+    func waitForDisplayedEntries() async {
+        while sortTask != nil || filterTask != nil {
+            await sortTask?.value
+            await filterTask?.value
+            if Task.isCancelled { return }
         }
     }
 
@@ -215,68 +408,15 @@ final class RemoteDirectoryBrowserModel: ObservableObject {
         canGoForward = !futureSegments.isEmpty
     }
 
-    nonisolated private static func parseListingOutput(
-        _ output: String,
-        segmentsSnapshot: [String]
-    ) -> ListingParseResult {
-        let sections = output.components(separatedBy: "\n___PORTER_LS_BEGIN___\n")
-        guard sections.count == 2 else {
-            return .invalidFormat
-        }
-
-        let pwd = sections[0].trimmingCharacters(in: .whitespacesAndNewlines)
-        var parsed = RemoteListingEntry.lsParse(lines: sections[1])
-        parsed.sort { lhs, rhs in
-            if lhs.isDirectory != rhs.isDirectory {
-                return lhs.isDirectory && !rhs.isDirectory
-            }
-            return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
-        }
-
-        if RemotePathCodec.parent(of: segmentsSnapshot) != nil {
-            parsed.insert(.parentDirectory, at: 0)
-        }
-
-        return .success(pwd: pwd, entries: parsed)
-    }
-
-    private static func sanitizedRemoteShellOutput(_ output: String) -> String {
-        output
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty && $0 != "___PORTER_ERR_CD" }
-            .joined(separator: "\n")
-    }
-
-    private static func humanReadableSSHFailure(exitCode: Int32, output: String, attemptedPath: String) -> String {
-        let tail = sanitizedRemoteShellOutput(output)
-        if tail.isEmpty {
-            return "SSH 执行失败（退出码 \(exitCode)）。请确认本机能用同一 Host 别名免交互登录远端，并检查路径「\(attemptedPath)」是否正确。"
-        }
-
-        let lines = tail.split(separator: "\n").map(String.init)
-        if let line = lines.first(where: { $0.contains("No such file or directory") }) {
-            return "无法进入「\(attemptedPath)」：远端路径不存在或拼写有误。\n\(line)"
-        }
-        if let line = lines.first(where: { $0.contains("Not a directory") }) {
-            return "「\(attemptedPath)」不是文件夹，无法作为目录打开。\n\(line)"
-        }
-        if let line = lines.first(where: { $0.contains("Permission denied") }) {
-            return "没有权限进入「\(attemptedPath)」。\n\(line)"
-        }
-
-        return "SSH 或远程 shell 出错（退出码 \(exitCode)）：\n\(tail)"
-    }
 }
 
 final class RemoteListingClickTracker {
     private var lastClickedName: String?
     private var lastClickTime = Date.distantPast
 
-    func registerClick(on name: String, at now: Date = Date()) -> Bool {
+    func registerClick(on name: String, at now: Date = Date(), interval: TimeInterval = 0.32) -> Bool {
         let isDoubleClick = lastClickedName == name
-            && now.timeIntervalSince(lastClickTime) <= 0.32
+            && now.timeIntervalSince(lastClickTime) <= interval
         lastClickedName = name
         lastClickTime = now
         return isDoubleClick

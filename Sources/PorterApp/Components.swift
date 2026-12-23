@@ -2,12 +2,122 @@ import AppKit
 import PorterCore
 import SwiftUI
 
+struct HostRowFrames: PreferenceKey {
+    static let defaultValue: [String: CGRect] = [:]
+
+    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
+        value.merge(nextValue(), uniquingKeysWith: { _, new in new })
+    }
+}
+
+/// Hover state belongs to the row, avoiding a full workspace refresh on every mouse move.
+struct HostSidebarButton: View {
+    let host: SSHHost
+    let note: String
+    let isSelected: Bool
+    var isRecent: Bool = false
+    let isPinned: Bool
+    let canReorder: Bool
+    let isDropTarget: Bool
+    let dragChanged: (CGPoint?) -> Void
+    let dragEnded: (CGPoint) -> Void
+    let togglePin: () -> Void
+    let action: () -> Void
+
+    private var pinTitle: String { isPinned ? "取消置顶" : "置顶" }
+    @State private var isHovering = false
+
+    @GestureState private var dragging = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            if canReorder {
+                Image(systemName: isHovering ? "line.3.horizontal" : "server.rack")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected || isHovering ? Color.porterAccent : Color.secondary)
+                    .frame(width: 28, height: 36)
+                    .contentShape(Rectangle())
+                    .highPriorityGesture(
+                        DragGesture(minimumDistance: 3, coordinateSpace: .named("hostList"))
+                            .updating($dragging) { _, active, _ in active = true }
+                            .onChanged { dragChanged($0.location) }
+                            .onEnded { dragEnded($0.location) }
+                    )
+                    .onChange(of: dragging) { _, active in
+                        if !active { dragChanged(nil) }
+                    }
+                    .help("按住上下拖动，在当前分区内排序")
+                    .accessibilityLabel("拖动排序")
+            } else {
+                Image(systemName: "server.rack")
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected ? Color.porterAccent : Color.secondary)
+                    .frame(width: 28, height: 36)
+            }
+            Button(action: action) {
+                HStack(spacing: 6) {
+                    HostSidebarRow(host: host, note: note)
+                    if isRecent {
+                        Image(systemName: "clock")
+                            .font(.caption2)
+                            .foregroundStyle(.tertiary)
+                            .help("最近访问")
+                            .accessibilityLabel("最近访问")
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityAddTraits(isSelected ? .isSelected : [])
+            Button(action: togglePin) {
+                Image(systemName: isPinned ? "pin.fill" : "pin")
+                    .font(.system(size: 12))
+                    .foregroundStyle(isPinned ? Color.porterAccent : Color.secondary)
+                    .frame(width: 32, height: 32)
+                    .contentShape(Circle())
+            }
+            .buttonStyle(.plain)
+            .help(pinTitle)
+            .accessibilityLabel(pinTitle)
+            .porterPointingHandCursor()
+            .opacity(isPinned || isHovering ? 1 : 0)
+        }
+        .padding(.leading, 10)
+        .padding(.trailing, 2)
+        .padding(.vertical, 5)
+        .background(
+            Color.porterSidebarRowHighlight.opacity(isSelected ? 1 : (isHovering ? 0.65 : 0)),
+            in: RoundedRectangle(cornerRadius: 10, style: .continuous)
+        )
+        .overlay {
+            if isDropTarget {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.porterAccent, lineWidth: 1)
+                    .allowsHitTesting(false)
+            }
+        }
+        .contentShape(Rectangle())
+        .background {
+            GeometryReader { geometry in
+                Color.clear.preference(key: HostRowFrames.self, value: [host.id: geometry.frame(in: .named("hostList"))])
+            }
+        }
+        .contextMenu {
+            Button(pinTitle, systemImage: isPinned ? "pin.slash" : "pin", action: togglePin)
+        }
+        .onHover { isHovering = $0 }
+    }
+}
+
 struct HostSidebarRow: View {
     let host: SSHHost
+    var note: String = ""
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             Text(host.name)
+                .lineLimit(1)
+                .truncationMode(.middle)
                 .font(.system(.body).weight(.medium))
                 .foregroundStyle(.primary)
             Text(host.subtitle)
@@ -15,6 +125,13 @@ struct HostSidebarRow: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.middle)
+            if !note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                Text(note)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.vertical, 4)
@@ -22,11 +139,48 @@ struct HostSidebarRow: View {
     }
 }
 
+struct HostNoteEditor: View {
+    @Binding var note: String
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text("主机备注")
+                    .font(.system(.subheadline).weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("仅保存在本机 Porter，不写入 SSH 配置")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+
+            TextField("例如：部署入口、测试环境、跳板机", text: $note, axis: .vertical)
+                .textFieldStyle(.plain)
+                .lineLimit(1...3)
+                .focused($isFocused)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(Color.porterSurface)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(
+                            isFocused ? Color.porterAccent.opacity(0.55) : Color.porterBorder,
+                            lineWidth: isFocused ? 1.5 : 1
+                        )
+                )
+                .animation(.easeOut(duration: 0.15), value: isFocused)
+        }
+    }
+}
+
 struct HostDetailHeader: View {
     let host: SSHHost
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 10) {
             ViewThatFits(in: .horizontal) {
                 HStack(alignment: .center, spacing: 12) {
                     titleText
@@ -61,6 +215,10 @@ struct HostDetailHeader: View {
                     MetaCell(label: "端口", value: host.port ?? "22")
                 }
             }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .background(Color.porterSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(Color.porterBorder, lineWidth: 1))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -68,6 +226,7 @@ struct HostDetailHeader: View {
     private var titleText: some View {
         Text(host.name)
             .font(.system(size: 34, weight: .semibold))
+            .tracking(-0.8)
             .foregroundStyle(.primary)
             .textSelection(.enabled)
             .lineLimit(2)
@@ -128,49 +287,46 @@ struct PathField: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
-                Text("默认远程目录")
+                Text("传输到")
                     .font(.system(.subheadline).weight(.semibold))
                     .foregroundStyle(.primary)
-                Text("设置后即可上传文件")
+                Text("为这台主机记住目标目录")
                     .font(.caption)
                     .foregroundStyle(.tertiary)
                     .lineLimit(1)
             }
 
             HStack(alignment: .center, spacing: 10) {
+                Image(systemName: "folder")
+                    .foregroundStyle(Color.porterAccent)
+                    .padding(.leading, 14)
                 TextField("/var/www/app 或 ~/uploads", text: $text)
                     .textFieldStyle(.plain)
                     .font(.system(.body, design: .monospaced))
                     .focused($isFocused)
-                    .padding(.horizontal, 12)
                     .padding(.vertical, 10)
-                    .background(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color.porterSurface)
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .strokeBorder(
-                                isFocused ? Color.porterAccent.opacity(0.55) : Color.porterBorder,
-                                lineWidth: isFocused ? 1.5 : 1
-                            )
-                    )
-                    .animation(.easeOut(duration: 0.15), value: isFocused)
 
                 Button {
                     isRemoteBrowserPresented = true
                 } label: {
-                    Image(systemName: "folder.fill")
-                        .imageScale(.medium)
+                    Label("浏览", systemImage: "chevron.right")
+                        .font(.system(.callout).weight(.medium))
                 }
                 .buttonStyle(.bordered)
                 .tint(Color.porterAccent)
                 .help("在远端按层级浏览并选择目录（需本机对该 Host 可免交互 ssh）")
                 .accessibilityLabel("远端目录层级浏览")
                 .porterPointingHandCursor()
+                .padding(.trailing, 8)
             }
+            .background(Color.porterSurface, in: RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(
+                isFocused ? Color.porterAccent.opacity(0.55) : Color.porterBorder,
+                lineWidth: isFocused ? 1.5 : 1
+            ))
+            .animation(.easeOut(duration: 0.15), value: isFocused)
 
-            Text("可直接输入路径，或通过右侧按钮连接远端浏览；上传走 SFTP，SSH 连接使用设置中指定的配置文件。")
+            Text("输入远端路径，或浏览文件夹后选择。")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
         }
@@ -185,11 +341,15 @@ struct TransientNotice: Identifiable, Equatable {
     enum Kind: Equatable {
         case success
         case error
-    }
 
-    static func kind(forConnectionTestResult result: String) -> Kind {
-        if result.contains("失败") || result.contains("错误") { return .error }
-        return .success
+        init(connectionPreflightStatus status: ConnectionPreflight.Result.Status) {
+            switch status {
+            case .success:
+                self = .success
+            case .failure:
+                self = .error
+            }
+        }
     }
 }
 
@@ -242,127 +402,55 @@ struct PorterTransientToast: View {
 
 struct StatusRow: View {
     let log: String
-    let isUploading: Bool
-    let uploadProgress: UploadProgressSnapshot?
-    let onCancelUpload: (() -> Void)?
-
-    private enum Kind { case idle, progress, success, error }
-
-    private var kind: Kind {
-        if isUploading { return .progress }
-        if log.contains("失败") || log.contains("错误") { return .error }
-        if log.contains("完成") || log.contains("连接正常") { return .success }
-        if log.contains("已取消") { return .idle }
-        return .idle
-    }
-
-    private var displayText: String {
-        if isUploading, let uploadProgress {
-            return uploadProgress.statusText
-        }
-        return log
-    }
 
     var body: some View {
-        HStack(alignment: .center, spacing: 10) {
-            indicator
-                .frame(width: 14, height: 14)
-
-            Text(displayText)
-                .font(.system(.callout, design: .monospaced))
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-                .lineLimit(3)
-                .truncationMode(.tail)
+        HStack(spacing: 10) {
+            Circle().fill(log.contains("失败") || log.contains("错误") ? Color.red : Color.secondary.opacity(0.5))
+                .frame(width: 8, height: 8)
+            Text(log).font(.system(.callout, design: .monospaced)).foregroundStyle(.secondary)
+                .textSelection(.enabled).lineLimit(3)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            if isUploading, let onCancelUpload {
-                Button("取消") {
-                    onCancelUpload()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .porterPointingHandCursor()
-            }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color.porterSurface.opacity(0.7))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color.porterBorder, lineWidth: 1)
-        )
-    }
-
-    @ViewBuilder
-    private var indicator: some View {
-        switch kind {
-        case .progress:
-            ProgressView()
-                .controlSize(.small)
-                .scaleEffect(0.7)
-        case .success:
-            Circle().fill(Color.green.opacity(0.9)).frame(width: 8, height: 8)
-        case .error:
-            Circle().fill(Color.red.opacity(0.9)).frame(width: 8, height: 8)
-        case .idle:
-            Circle().fill(Color.secondary.opacity(0.5)).frame(width: 8, height: 8)
-        }
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .background(Color.porterSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(Color.porterBorder))
     }
 }
 
 struct DropZone: View {
     let isTargeted: Bool
-    let isUploading: Bool
-    let uploadProgress: UploadProgressSnapshot?
+    let compact: Bool
 
-    private var iconName: String {
-        if isUploading { return "arrow.triangle.2.circlepath" }
-        return isTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down"
-    }
-
-    private var primaryText: String {
-        if isUploading {
-            return uploadProgress?.statusText ?? "正在上传…"
-        }
-        return isTargeted ? "释放即可上传" : "把文件拖到这里"
-    }
-
-    private var supportText: String {
-        if isUploading { return "传输进行中，可点击下方状态栏取消" }
-        return "或点击下方按钮选择本地文件"
-    }
+    private var iconName: String { isTargeted ? "tray.and.arrow.down.fill" : "tray.and.arrow.down" }
+    private var primaryText: String { isTargeted ? "释放即可上传" : "把文件拖到这里" }
 
     var body: some View {
-        VStack(spacing: 14) {
+        let layout = compact ? AnyLayout(HStackLayout(spacing: 12)) : AnyLayout(VStackLayout(spacing: 16))
+        return layout {
             ZStack {
                 Circle()
                     .fill(
                         isTargeted
                             ? Color.porterAccent.opacity(0.16)
-                            : Color.primary.opacity(0.05)
+                            : Color.porterAccent.opacity(0.08)
                     )
-                    .frame(width: 64, height: 64)
+                    .frame(width: compact ? 36 : 64, height: compact ? 36 : 64)
                 Image(systemName: iconName)
-                    .font(.system(size: 26, weight: .regular))
-                    .foregroundStyle(isTargeted ? Color.porterAccent : .secondary)
-                    .symbolEffect(.pulse, options: .repeating, value: isUploading)
+                    .font(.system(size: compact ? 17 : 26, weight: .regular))
+                    .foregroundStyle(Color.porterAccent)
             }
 
-            VStack(spacing: 4) {
+            VStack(alignment: compact ? .leading : .center, spacing: 4) {
                 Text(primaryText)
-                    .font(.system(.title3).weight(.medium))
+                    .font(.system(compact ? .body : .title3).weight(.medium))
                     .foregroundStyle(.primary)
-                Text(supportText)
+                Text("支持多个文件与文件夹，也可点击选择")
                     .font(.callout)
                     .foregroundStyle(.secondary)
             }
         }
-        .frame(maxWidth: .infinity, minHeight: 220)
-        .padding(28)
+        .frame(maxWidth: .infinity, minHeight: compact ? 44 : 164)
+        .padding(compact ? 12 : 28)
         .background(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(
@@ -379,8 +467,9 @@ struct DropZone: View {
                 )
         )
         .animation(.easeOut(duration: 0.18), value: isTargeted)
+        .accessibilityElement(children: .combine)
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
-        .porterPointingHandCursor(!isUploading)
+        .porterPointingHandCursor()
     }
 }
 
